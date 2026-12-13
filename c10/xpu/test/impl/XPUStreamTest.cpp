@@ -6,13 +6,10 @@
 #include <c10/xpu/XPUStream.h>
 #include <c10/xpu/test/impl/XPUTest.h>
 
-#include <memory>
 #include <optional>
 
 #include <thread>
 #include <unordered_set>
-#include <utility>
-#include <vector>
 
 static bool has_xpu() {
   return c10::xpu::device_count() > 0;
