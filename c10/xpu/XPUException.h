@@ -12,6 +12,8 @@
 
 namespace c10::xpu {
 
+// Identifies an async handler's error summary by its exception type.
+// Remains catchable as sycl::exception.
 class AsyncSummaryError : public sycl::exception {
  public:
   explicit AsyncSummaryError(const std::string& message)
@@ -68,6 +70,11 @@ inline const char* syclErrorName(const std::error_code& code) {
       location, static_cast<int32_t>(code.value()), formatted_message);
 }
 
+// Translates SYCL exceptions at the wrapped call's source location.
+// Allocation failures become OutOfMemoryError; other SYCL exceptions and
+// async summaries become AcceleratorError. Non-SYCL exceptions propagate.
+// For SYCL-category errors, error_code stores the numeric sycl::errc value.
+// Async summaries use runtime, individual errors are detailed in warnings.
 template <typename Func>
 inline decltype(auto) withSyclErrorTranslation(
     Func&& func,
@@ -123,6 +130,7 @@ static inline sycl::async_handler asyncHandler =
 
 } // namespace c10::xpu
 
+// Evaluates the wrapped expression once and translates SYCL exceptions.
 #define C10_XPU_CHECK(...)                     \
   ::c10::xpu::withSyclErrorTranslation(        \
       [&]() -> auto { return (__VA_ARGS__); }, \
