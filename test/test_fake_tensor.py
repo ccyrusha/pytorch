@@ -1089,9 +1089,7 @@ class TestFakeTensor(_TestFakeTensorHelpers, TestCase):
                 const_moved = const.to("cuda:0")
                 self.checkType(const_moved, "cuda", [1])
                 self.assertIsNone(const_moved.constant)
-                put = torch.ops.prims.device_put.default(
-                    const, torch.device("cuda:0")
-                )
+                put = torch.ops.prims.device_put.default(const, torch.device("cuda:0"))
                 self.checkType(put, "cuda", [1])
                 self.assertIsNone(put.constant)
 
