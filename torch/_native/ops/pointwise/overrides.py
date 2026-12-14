@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import math
 import threading
-from typing import Any, TYPE_CHECKING
+from typing import Any, get_args, TYPE_CHECKING
 
 import torch
 from torch._prims_common import (
@@ -11,6 +11,7 @@ from torch._prims_common import (
     is_non_overlapping_and_dense_or_false,
     make_contiguous_strides_for,
 )
+from torch._prims_common.wrappers import _maybe_resize_out
 from torch._tensor_iterator import TensorIterator
 
 from ... import cutedsl_utils as cu
@@ -24,8 +25,8 @@ from ...utils import capability as cap
 from ...utils.lazy import LazyModule
 from ...utils.operator import variant_aten_name
 from ...utils.scalar import check_scalar, f32, round_float
-from ...utils.tensor import can_use_32bit_indexing, const_data_ptr
-from .layout import output_strides, row_gap_view
+from .layout import output_strides
+from .signature import Functor, inspect_functor, specialize
 from .table import (
     _INT_DTYPES,
     POINTWISE_DEF_TABLE,
@@ -40,15 +41,8 @@ if TYPE_CHECKING:
 
     from ...cutedsl import dtypes as dt
     from . import kernel as K, ops, transpose_copy as TC
-    from ._types import (
-        CacheKey,
-        Number,
-        OperatorResult,
-        PromotionOperands,
-        Shape,
-        TransposeSpec,
-    )
-    from .signature import Functor, Signature
+    from ._types import CacheKey, Number, OperatorResult, Shape, TransposeSpec
+    from .signature import Signature
 else:
     # Keep cutlass and kernel imports lazy during `import torch`.
     dt = LazyModule("torch._native.cutedsl.dtypes")
@@ -60,7 +54,7 @@ else:
 _SUPPORTED = (torch.float16, torch.bfloat16, torch.float32, torch.float64)
 
 
-# Complex and float8 conversions use ATen.
+# Float8 conversions use ATen.
 _CONV_DTYPES = (
     _SUPPORTED
     + _INT_DTYPES
@@ -76,28 +70,6 @@ _CONV_DTYPES = (
 _CONV_STORAGE_DTYPES = _CONV_DTYPES + (torch.bool,)
 
 
-def _layouts_serveable(ins: Sequence[torch.Tensor]) -> bool:
-    if all(t.is_contiguous() for t in ins):
-        return True
-    arrays = [t for t in ins if t.numel() != 1]
-    if arrays and all(
-        t.shape == arrays[0].shape
-        and t.stride() == arrays[0].stride()
-        and is_non_overlapping_and_dense_or_false(t)
-        for t in arrays
-    ):
-        return True
-    gaps = {row_gap_view(t) for t in ins if not t.is_contiguous()}
-    if not gaps:
-        return True
-    if None in gaps:
-        return False
-    if len(gaps) > 1:
-        return False  # Different pitches need the TMA planner.
-    # Contiguous operands have different row geometry from padded operands.
-    return all(row_gap_view(t) in gaps for t in ins)
-
-
 def _device_ref(ins: Sequence[torch.Tensor]) -> torch.Tensor | None:
     return next((t for t in ins if not _is_wrapped_scalar(t)), None)
 
@@ -109,24 +81,13 @@ def _layout_operands(
     return tuple((t.dtype, tuple(t.shape), t.stride()) for t in operands)
 
 
-def _needs_native_narrowing(source: torch.dtype, destination: torch.dtype) -> bool:
-    # c10 narrows these types through FP32; the executor's scalar cast is direct.
-    return destination in (torch.float16, torch.bfloat16) and (
-        source is torch.float64
-        or (not source.is_floating_point and source.itemsize >= 4)
-    )
-
-
 def _supported(t: object, dtypes: Sequence[torch.dtype]) -> bool:
     # Resolving lazy neg/conj views can redispatch through copy_.
     return (
         isinstance(t, torch.Tensor)
         and not cap.is_traced(t)
-        and t.dtype in dtypes
-        and t.numel() > 0
-        and can_use_32bit_indexing(t)
-        and not t.is_neg()
-        and not t.is_conj()
+        and t.layout is torch.strided
+        and (t.dtype in dtypes or (_is_wrapped_scalar(t) and t.dtype.is_floating_point))
     )
 
 
@@ -164,32 +125,61 @@ def _mode_of(row: PointwiseDef, args: tuple[Any, ...], kwargs: dict[str, Any]) -
     return tail[0] if tail else None
 
 
-def _mode_fn_and_promotion(
+def _functor_and_promotion(
     row: PointwiseDef,
     args: tuple[Any, ...],
     kwargs: dict[str, Any],
 ) -> tuple[Functor | None, PromotionKind | None]:
-    mode = _mode_of(row, args, kwargs)
-    fns = row.mode_fns or {}
-    if mode not in fns:
-        return None, None
-    promo = (row.mode_promotion or {}).get(mode, row.promotion)
-    return fns[mode], promo
-
-
-def _promo_key(ins: Sequence[torch.Tensor]) -> PromotionOperands:
-    r"""Operand dtypes and scalar/tensor promotion tiers."""
-    return tuple((t.dtype, t.dim() == 0) for t in ins)
+    fn: Functor | None = row.fn
+    promotion = row.promotion
+    if row.mode_kwarg is not None:
+        mode = _mode_of(row, args, kwargs)
+        fn = (row.mode_fns or {}).get(mode)
+        promotion = (row.mode_promotion or {}).get(mode, row.promotion)
+    if fn is not None and fn.name in ("_floor_divide_int", "_div_trunc_int"):
+        if any(t.dtype.is_floating_point for t in args[: row.nin]):
+            name = "_floor_divide" if fn.name == "_floor_divide_int" else "_div_trunc"
+            fn = Functor(name + "_cpu" if _is_wrapped_scalar(args[1]) else name)
+    if fn is not None and fn.name == "_div" and _is_wrapped_scalar(args[1]):
+        fn = Functor("_mul")
+    return fn, promotion
 
 
 def _signature(
     row: PointwiseDef,
-    in_dtypes: PromotionOperands,
+    inputs: Sequence[torch.Tensor],
     promotion: PromotionKind | None = None,
     fn: Functor | None = None,
+    scalars: Sequence[Number | None] = (),
+    out: torch.Tensor | None = None,
 ) -> Signature:
     promotion = row.promotion if promotion is None else promotion
-    return (fn or row.fn).signature(in_dtypes, promotion, row.nout)
+    function = ops.get_fn(fn or row.fn)
+    annotations, _ = inspect_functor(function)
+    scalar_inputs = [
+        torch._C._wrapped_scalar_tensor(value)
+        for value, annotation in zip(scalars, annotations[row.nin :])
+        if value is not None and get_args(annotation)[1:] == ("storage",)
+    ]
+    iterator = TensorIterator(
+        outputs=[None],
+        const_inputs=[*inputs, *scalar_inputs],
+        check_all_same_device=False,
+        promote_inputs_to_common_dtype=True,
+        promote_integer_inputs_to_float=promotion is PromotionKind.INT_TO_FLOAT,
+        cast_common_dtype_to_outputs=promotion is not PromotionKind.ALWAYS_BOOL,
+        static_dtype=torch.bool if promotion is PromotionKind.ALWAYS_BOOL else None,
+        static_device=torch.device("meta"),
+    )
+    common = iterator.common_dtype
+    if common is None:
+        raise RuntimeError("pointwise inputs have no common dtype")
+    result = (
+        out.dtype
+        if out is not None and any(get_args(a)[1:] == ("output",) for a in annotations)
+        else iterator.output().dtype
+    )
+    return specialize(function, common, result, row.nout)
 
 
 def _out_tensor(
@@ -227,7 +217,6 @@ def _make_dtype_cond(
             and not (
                 (row.exact_out_dtype or generated_out) and target.dtype != result_dtype
             )
-            and not _needs_native_narrowing(result_dtype, target.dtype)
         )
 
     return cond
@@ -246,7 +235,7 @@ def _make_cond(row: PointwiseDef, variant: PointwiseVariant) -> Callable[..., bo
         ref = _device_ref(ins)
         if ref is None or cap.is_traced(ref):
             return False
-        if not (cap.device_ok(ref, _ARCH_MAJORS) and cap.on_current_device(ref)):
+        if not cap.device_ok(ref, _ARCH_MAJORS, capabilities=_CAPABILITIES):
             return False
         cpu_inputs = [i for i, t in enumerate(ins) if _is_wrapped_scalar(t)]
         if len(cpu_inputs) > 1 or (
@@ -259,19 +248,18 @@ def _make_cond(row: PointwiseDef, variant: PointwiseVariant) -> Callable[..., bo
             if not (
                 isinstance(tgt, torch.Tensor)
                 and not cap.is_traced(tgt)
-                and is_non_overlapping_and_dense_or_false(tgt)
+                and tgt.layout is torch.strided
                 and tgt.device == ref.device
-                and const_data_ptr(tgt) % 16 == 0
             ):
                 return False
-        if not all(_supported(t, dtypes) for t in ins):
+        if not all(
+            _supported(t, _CONV_STORAGE_DTYPES if _is_wrapped_scalar(t) else dtypes)
+            for t in ins
+        ):
             return False
         if any(
             t.device != ref.device and i not in cpu_inputs for i, t in enumerate(ins)
         ):
-            return False
-        # Host scalar reads cannot be replayed by CUDA graphs.
-        if cpu_inputs and torch.cuda.is_current_stream_capturing():
             return False
         scalars = _scalars(row, args, kwargs)
         if any(isinstance(s, complex) for s in scalars):
@@ -292,71 +280,39 @@ def _make_cond(row: PointwiseDef, variant: PointwiseVariant) -> Callable[..., bo
         if row.aten == "clamp":
             if all(s is None for s in scalars):
                 return False
-            if not ins[0].dtype.is_floating_point and any(
-                isinstance(s, float) for s in scalars
-            ):
-                return False
-        promotion = None
-        functor = None
-        if row.mode_kwarg is not None:
-            functor, promotion = _mode_fn_and_promotion(row, args, kwargs)
-            if functor is None:
-                return False
-            # Float div floor/trunc via fmod is inexact; defer to ATen's exact kernels.
-            if row.mode_int_only and _mode_of(row, args, kwargs) in row.mode_int_only:
-                if any(t.dtype.is_floating_point for t in ins):
-                    return False
-        signature = _signature(row, _promo_key(ins), promotion, functor)
+        functor, promotion = _functor_and_promotion(row, args, kwargs)
+        if functor is None:
+            return False
+        signature = _signature(row, ins, promotion, functor, scalars, tgt)
         result = signature.results[0]
+        if signature.storage not in dtypes:
+            return False
         try:
             for scalar, dtype in zip(
                 scalars, signature.arguments[row.nin :], strict=True
             ):
                 if scalar is not None:
                     check_scalar(scalar, dtype)
-            for index, value in enumerate(ins):
-                if index in cpu_inputs:
-                    scalar = value.item()
-                    scalar_dtype = signature.input_dtype(index, True)
-                    if value.dtype.is_floating_point and not math.isfinite(scalar):
-                        return False
-                    check_scalar(scalar, scalar_dtype)
         except (OverflowError, ValueError):
             return False
-        basic_layout = _layouts_serveable(ins)
         try:
             bshape = torch.broadcast_shapes(*(t.shape for t in ins))
         except RuntimeError:
             return False
-        if math.prod(bshape) >= 2**31 - 1:
-            return False
         if not dtype_cond(ins, result, tgt):
             return False
-        if variant != "functional":
-            if row.aten != "threshold":
-                torch._C._assert_tensor_overlap(tgt, list(ins))
-            if tuple(tgt.shape) != tuple(bshape):
-                return False
-        if any(
-            i not in cpu_inputs and _needs_native_narrowing(t.dtype, signature.storage)
-            for i, t in enumerate(ins)
+        annotations, _ = inspect_functor(ops.get_fn(functor))
+        if (
+            tgt is not None
+            and any(get_args(a)[1:] == ("output",) for a in annotations)
+            and not torch.can_cast(signature.storage, tgt.dtype)
         ):
             return False
-        if not basic_layout:
-            dtype = tgt.dtype if isinstance(tgt, torch.Tensor) else result
-            return (
-                row.nout == 1
-                and K.tma_eligible(
-                    ins,
-                    tuple(bshape),
-                    dtype,
-                    tgt,
-                    out_strides=output_strides(_layout_operands(row, ins), dtype)
-                    if variant == "functional"
-                    else None,
-                )
-                is not None
-            )
+        if isinstance(tgt, torch.Tensor):
+            if variant == "inplace" and tuple(tgt.shape) != tuple(bshape):
+                return False
+            if row.aten != "threshold":
+                torch._C._assert_tensor_overlap(tgt, list(ins))
         return True
 
     return cond
@@ -379,23 +335,24 @@ def _make_impl(
         )
         consts = tuple(
             dt.scalar_arg(s, dtype)
-            for s, dtype in zip(scalars, signature.arguments[row.nin :], strict=True)
+            for s, dtype in zip(scalars, signature.arguments[len(ins) :], strict=True)
         )
         out_dtypes = tuple(t.dtype for t in targets)
         fn = fn_override or row.fn
-        K.run(
-            ops.get_fn(fn),
-            (row.aten,),
-            row.nin,
-            row.nout,
-            consts,
-            ct,
-            ins,
-            out_dtypes,
-            out=targets,
-            input_casts=casts,
-            result_dtypes=signature.results,
-        )
+        with torch.cuda.device(targets[0].device):
+            K.run(
+                ops.get_fn(fn),
+                (row.aten,),
+                len(ins),
+                row.nout,
+                consts,
+                ct,
+                ins,
+                out_dtypes,
+                out=targets,
+                input_casts=casts,
+                result_dtypes=signature.results,
+            )
 
     def _targets(
         args: tuple[Any, ...],
@@ -417,21 +374,47 @@ def _make_impl(
             ]
         if variant == "out":
             out = kwargs["out"]
-            return list(out) if isinstance(out, (tuple, list)) else [out]
+            outputs = list(out) if isinstance(out, (tuple, list)) else [out]
+            shape = torch.broadcast_shapes(*(t.shape for t in ins))
+            return [_maybe_resize_out(target, shape) for target in outputs]
         return [args[0]]
 
     def impl(*args: Any, **kwargs: Any) -> OperatorResult:
-        ins = args[: row.nin]
-        in_dtypes = _promo_key(ins)
-        fn_override, promotion = (
-            _mode_fn_and_promotion(row, args, kwargs)
-            if row.mode_kwarg is not None
-            else (None, None)
+        ins = [
+            t.clone() if t._is_zerotensor() else t.resolve_conj().resolve_neg()
+            for t in args[: row.nin]
+        ]
+        fn_override, promotion = _functor_and_promotion(row, args, kwargs)
+        cpu_divisor = (
+            row.fn.name == "_div"
+            and fn_override is not None
+            and fn_override.name == "_mul"
         )
-        signature = _signature(row, in_dtypes, promotion, fn_override)
+        signature = _signature(
+            row,
+            ins,
+            promotion,
+            fn_override,
+            _scalars(row, args, kwargs),
+            _out_tensor(variant, args, kwargs),
+        )
         scalars = _scalars(row, args, kwargs, signature.results[0])
         targets = _targets(args, kwargs, ins, signature)
-        _run_into(targets, ins, scalars, signature, fn_override)
+        if cpu_divisor:
+            # ATen takes the reciprocal in FP64 before rounding to opmath.
+            divisor = float(ins[1].item())
+            inverse = (
+                math.copysign(math.inf, divisor) if divisor == 0 else 1.0 / divisor
+            )
+            scalars = (f32(inverse) if signature.compute is torch.float32 else inverse,)
+            ins = ins[:1]
+        launch_targets = [
+            torch.empty_like(t) if t.is_neg() or t.is_conj() else t for t in targets
+        ]
+        _run_into(launch_targets, ins, scalars, signature, fn_override)
+        for target, launched in zip(targets, launch_targets):
+            if target is not launched:
+                target.copy_(launched)
         return targets[0] if row.nout == 1 else tuple(targets)
 
     return impl
@@ -628,7 +611,7 @@ def _transpose_source_serveable(
         and not src.is_conj()
         and not src._is_zerotensor()
         and not cap.is_traced(src)
-        and cap.device_ok(src, _ARCH_MAJORS)
+        and cap.device_ok(src, _ARCH_MAJORS, capabilities=_CAPABILITIES)
         and cap.on_current_device(src)
     ):
         return False
@@ -754,8 +737,8 @@ def _transpose_copy_plan(
         and out.dtype == src.dtype
         and out.device == src.device
         and out.is_contiguous()
-        and not out.is_neg()
-        and not out.is_conj()
+        and out.layout is torch.strided
+        and not out._is_zerotensor()
         and not cap.is_traced(out)
         and not torch._C._is_alias_of(out, src)
     ):
@@ -891,13 +874,10 @@ def _fill_cond(self: torch.Tensor, value: Number) -> bool:
     valid = (
         isinstance(self, torch.Tensor)
         and self.dtype in _FILL_DTYPES
-        and self.numel() > 0
-        and can_use_32bit_indexing(self)
-        and not self.is_neg()
-        and not self.is_conj()
+        and self.layout is torch.strided
+        and not self._is_zerotensor()
         and not cap.is_traced(self)
-        and cap.device_ok(self, _ARCH_MAJORS)
-        and cap.on_current_device(self)
+        and cap.device_ok(self, _ARCH_MAJORS, capabilities=_CAPABILITIES)
     )
     if not valid:
         return False
@@ -915,17 +895,21 @@ def _fill_impl(self: torch.Tensor, value: Number) -> torch.Tensor:
             value = round_float(value, compute)
         compute = torch.float32
     # Match native Scalar conversion before boxing at launch precision.
-    K.run(
-        ops.get_fn("_fill"),
-        ("fill_",),
-        0,
-        1,
-        (dt.scalar_arg(value, compute),),
-        dt.torch2cute[compute],
-        [],
-        (self.dtype,),
-        out=[self],
-    )
+    target = torch.empty_like(self) if self.is_neg() or self.is_conj() else self
+    with torch.cuda.device(self.device):
+        K.run(
+            ops.get_fn("_fill"),
+            ("fill_",),
+            0,
+            1,
+            (dt.scalar_arg(value, compute),),
+            dt.torch2cute[compute],
+            [],
+            (self.dtype,),
+            out=[target],
+        )
+    if target is not self:
+        self.copy_(target)
     return self
 
 
@@ -944,13 +928,10 @@ def _range_out_serveable(out: torch.Tensor | None) -> bool:
     if not (
         isinstance(out, torch.Tensor)
         and out.dtype in _RANGE_DTYPES
-        and out.numel() > 0
-        and can_use_32bit_indexing(out)
-        and not out.is_neg()
-        and not out.is_conj()
+        and out.layout is torch.strided
+        and not out._is_zerotensor()
         and not cap.is_traced(out)
-        and cap.device_ok(out, _ARCH_MAJORS)
-        and cap.on_current_device(out)
+        and cap.device_ok(out, _ARCH_MAJORS, capabilities=_CAPABILITIES)
     ):
         return False
     # Match TensorIterator's rejection of definite internal overlap.
@@ -984,23 +965,39 @@ def _arange_out_cond(
         return False
     if (step > 0 and end < start) or (step < 0 and end > start):
         return False
-    if out.dtype is torch.int64 and all(type(s) is int for s in (start, end, step)):
-        try:
-            # Preserve native fallback when its Int64 count intermediates overflow.
-            distance = end - start
-            numerator = distance + step
-            sign = 1 if step > 0 else -1
-            for value in (end, distance, numerator, numerator - sign):
-                check_scalar(value, compute)
-        except (OverflowError, ValueError):
-            return False
+    try:
+        _arange_count(start, end, step, out.dtype)
+    except (OverflowError, ValueError):
+        return False
+    return True
+
+
+def _arange_count(start: Number, end: Number, step: Number, dtype: torch.dtype) -> int:
+    if (
+        isinstance(start, complex)
+        or isinstance(end, complex)
+        or isinstance(step, complex)
+    ):
+        raise TypeError("arange requires real scalars")
+    if (
+        dtype is torch.int64
+        and isinstance(start, int)
+        and isinstance(end, int)
+        and isinstance(step, int)
+    ):
+        # Match native Int64 count overflow checks.
+        distance = end - start
+        numerator = distance + step
+        sign = 1 if step > 0 else -1
+        for value in (end, distance, numerator, numerator - sign):
+            check_scalar(value, torch.int64)
         count = -((start - end) // step)
     else:
         ratio = (float(end) - float(start)) / float(step)
         if not math.isfinite(ratio):
-            return False
+            raise OverflowError("arange size is not finite")
         count = math.ceil(ratio)
-    return out.numel() == count
+    return count
 
 
 def _arange_out_impl(
@@ -1009,20 +1006,27 @@ def _arange_out_impl(
     # Optional out mirrors the schema; admission requires a tensor.
     if out is None:
         raise AssertionError("arange.start_out requires an out tensor")
+    count = _arange_count(start, end, step, out.dtype)
+    if out.numel() != count:
+        _maybe_resize_out(out, (count,))
     compute = _range_compute(out.dtype)
     ct = dt.torch2cute[compute]
-    K.run(
-        ops.get_fn("_arange"),
-        ("arange.start_out",),
-        0,
-        1,
-        (dt.scalar_arg(start, compute), dt.scalar_arg(step, compute)),
-        ct,
-        [],
-        (out.dtype,),
-        out=[out],
-        with_index=True,
-    )
+    target = torch.empty_like(out) if out.is_neg() or out.is_conj() else out
+    with torch.cuda.device(out.device):
+        K.run(
+            ops.get_fn("_arange"),
+            ("arange.start_out",),
+            0,
+            1,
+            (dt.scalar_arg(start, compute), dt.scalar_arg(step, compute)),
+            ct,
+            [],
+            (out.dtype,),
+            out=[target],
+            with_index=True,
+        )
+    if target is not out:
+        out.copy_(target)
     return out
 
 
@@ -1031,20 +1035,24 @@ def _linspace_out_cond(
 ) -> bool:
     if isinstance(start, complex) or isinstance(end, complex):
         return False
-    # ATen handles steps 0/1 as empty/fill special cases.
-    if not isinstance(steps, int) or steps < 2:
+    if not isinstance(steps, int) or steps < 0:
         return False
-    if out is None or not _range_out_serveable(out) or out.numel() != steps:
+    if out is None or not _range_out_serveable(out):
         return False
+    if steps == 0:
+        return True
     if out.dtype.is_floating_point:
         try:
             round_float(float(start), out.dtype)
-            round_float(float(end), out.dtype)
+            if steps > 1:
+                round_float(float(end), out.dtype)
         except (OverflowError, ValueError):
             return False
     else:
-        limits = torch.iinfo(out.dtype)
-        if not all(limits.min <= s <= limits.max for s in (start, end)):
+        try:
+            for value in (start,) if steps == 1 else (start, end):
+                check_scalar(value, out.dtype)
+        except (OverflowError, ValueError):
             return False
     return True
 
@@ -1059,6 +1067,12 @@ def _linspace_out_impl(
     # Integer endpoints truncate as in ATen; narrow floats compute in FP32.
     if out is None:
         raise AssertionError("linspace.out requires an out tensor")
+    if out.numel() != steps:
+        _maybe_resize_out(out, (steps,))
+    if steps == 0:
+        return out
+    if steps == 1:
+        return _fill_impl(out, start)
     if not out.dtype.is_floating_point:
         start, end = int(start), int(end)
     compute = (
@@ -1070,23 +1084,33 @@ def _linspace_out_impl(
     step = f32(end - start) if compute is torch.float32 else end - start
     denominator = round_float(float(steps - 1), compute)
     step = round_float(step / denominator, compute)
-    K.run(
-        ops.get_fn("_linspace"),
-        ("linspace.out",),
-        0,
-        1,
-        # Keep index distances integral until subtraction to avoid float rounding.
-        (ct(start), ct(end), ct(step), dt.Int64(steps // 2), dt.Int64(steps - 1)),
-        ct,
-        [],
-        (out.dtype,),
-        out=[out],
-        with_index=True,
-    )
+    target = torch.empty_like(out) if out.is_neg() or out.is_conj() else out
+    with torch.cuda.device(out.device):
+        K.run(
+            ops.get_fn("_linspace"),
+            ("linspace.out",),
+            0,
+            1,
+            # Keep index distances integral until subtraction to avoid float rounding.
+            (ct(start), ct(end), ct(step), dt.Int64(steps // 2), dt.Int64(steps - 1)),
+            ct,
+            [],
+            (out.dtype,),
+            out=[target],
+            with_index=True,
+        )
+    if target is not out:
+        out.copy_(target)
     return out
 
 
 def register_pointwise_overrides() -> None:
+    if (
+        not cu.runtime_available()
+        or cu.check_native_jit_disabled()
+        or not cu._version_is_ok()
+    ):
+        return
     for row in POINTWISE_DEF_TABLE:
         for variant in POINTWISE_VARIANTS:
             if row.skip_out_variant and variant == "out":
